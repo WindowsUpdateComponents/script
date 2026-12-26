@@ -1,0 +1,2000 @@
+--[[
+    SINTONIA RP - SCRIPT 2: LOADER + HUB + JOGO INDISPONIVEL  (v4.2, revisao com correcoes)
+
+    ONDE COLAR: no script PROTEGIDO da Obscura (o que e executado por Obscura.Run()).
+                Tambem funciona sozinho como loadstring / LocalScript.
+
+    FLUXO COMPLETO
+      Script 1 (UI principal da Obscura) -> valida key -> Obscura.SetKey -> Obscura.Run
+        -> executa ESTE script:
+             loading -> (PlaceId correto) Hub  |  (outro jogo) Jogo indisponivel + kick em 5s
+
+    Este script NAO tem campo de key nem chama a API da Obscura.
+
+    NOME DO JOGO: vem so do GetProductInfoAsync (aceito apenas se contiver "sintonia");
+    caso contrario usa Config.FallbackName. Nao usa games.roblox.com.
+
+    INTEGRACAO FUTURA (AutoRevista/AutoTroca): veja onMainScriptStarted() e o gancho
+    getgenv().__SintoniaReady(). O script futuro chama esse gancho ao iniciar.
+]]
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local ContentProvider = game:GetService("ContentProvider")
+local MarketplaceService = game:GetService("MarketplaceService")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local Stats = game:GetService("Stats")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+local LP = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+local function getEnv()
+    local ok, res = pcall(function()
+        return getgenv()
+    end)
+    if ok and type(res) == "table" then
+        return res
+    end
+    return _G
+end
+
+local env = getEnv()
+if typeof(env.__SintoniaUI) == "function" then
+    pcall(env.__SintoniaUI)
+end
+
+for _, v in ipairs(Lighting:GetChildren()) do
+    if v:IsA("BlurEffect") and string.sub(v.Name, 1, 14) == "MenuLoaderBlur" then
+        pcall(function()
+            v:Destroy()
+        end)
+    end
+end
+
+local Config = {
+    PlaceId = 125299131646017,
+    FallbackName = "Sintonia RP",
+    Version = "v4.2",
+    MinStepTime = 0.45,
+    BlurLoading = 16,
+    BlurUI = 10,
+    KickDelay = 5,
+    KickMessage = "Jogo indisponível",
+    WaitBoxSeconds = 10,
+    ModuleMessageInterval = 2,
+}
+
+-- mensagens rotativas do Hub (visual; aguardando integracao futura)
+local ModuleMessages = {
+    "Carregando módulos...",
+    "Sincronizando configurações...",
+    "Baixando módulos complementares...",
+    "Inicializando bibliotecas internas...",
+    "Verificando integridade dos arquivos...",
+    "Carregando pacotes de dados...",
+    "Compilando recursos...",
+    "Otimizando ambiente de execução...",
+    "Baixando atualizações pendentes...",
+    "Extraindo arquivos temporários...",
+    "Validando assinaturas de módulos...",
+    "Preparando interface...",
+    "Carregando módulos gráficos...",
+    "Ajustando os últimos detalhes...",
+    "Aguardando script principal...",
+}
+
+-- Paleta neutra (zinc) + acento dourado
+local Themes = {
+    Light = {
+        bg = Color3.fromRGB(232, 232, 235),
+        card = Color3.fromRGB(255, 255, 255),
+        line = Color3.fromRGB(228, 228, 231),
+        text = Color3.fromRGB(24, 24, 27),
+        sub = Color3.fromRGB(82, 82, 91),
+        dim = Color3.fromRGB(124, 124, 134),
+        accent = Color3.fromRGB(184, 140, 36),
+        accentHi = Color3.fromRGB(232, 184, 64),
+        soft = Color3.fromRGB(246, 246, 247),
+        track = Color3.fromRGB(232, 232, 235),
+        avatarBg = Color3.fromRGB(238, 238, 241),
+        danger = Color3.fromRGB(200, 48, 48),
+        dangerBg = Color3.fromRGB(253, 236, 236),
+        success = Color3.fromRGB(22, 150, 74),
+    },
+    Dark = {
+        bg = Color3.fromRGB(9, 9, 11),
+        card = Color3.fromRGB(24, 24, 27),
+        line = Color3.fromRGB(46, 46, 52),
+        text = Color3.fromRGB(250, 250, 250),
+        sub = Color3.fromRGB(168, 168, 176),
+        dim = Color3.fromRGB(122, 122, 132),
+        accent = Color3.fromRGB(214, 176, 60),
+        accentHi = Color3.fromRGB(246, 208, 96),
+        soft = Color3.fromRGB(34, 34, 39),
+        track = Color3.fromRGB(46, 46, 52),
+        avatarBg = Color3.fromRGB(39, 39, 44),
+        danger = Color3.fromRGB(248, 113, 113),
+        dangerBg = Color3.fromRGB(58, 30, 32),
+        success = Color3.fromRGB(74, 222, 128),
+    },
+}
+
+local state = {
+    theme = "Light", -- sempre inicia no modo claro
+    alive = true,
+    connections = {},
+    closing = false,
+    cardFxAt = math.huge,
+    kickAt = nil,
+    kicked = false,
+    hubHidden = false, -- card escondido pelo botao X
+    waitUntil = nil, -- fim da caixa de aviso (os.clock)
+    modulesActive = true, -- mensagens rotativas ligadas
+    modulesStart = nil,
+    modulesIdx = 0,
+}
+
+local function currentTheme()
+    return Themes[state.theme]
+end
+
+-- ------------------------------------------------------------------ utils
+
+local function withTimeout(fn, seconds)
+    local done, result = false, nil
+    task.spawn(function()
+        local ok, r = pcall(fn)
+        if ok then
+            result = r
+        end
+        done = true
+    end)
+    local started = os.clock()
+    while not done and os.clock() - started < seconds do
+        task.wait(0.05)
+    end
+    return result
+end
+
+local function resolveParent()
+    if typeof(gethui) == "function" then
+        local ok, holder = pcall(gethui)
+        if ok and holder then
+            return holder
+        end
+    end
+    local ok, cg = pcall(function()
+        local service = game:GetService("CoreGui")
+        local _ = service.Name
+        return service
+    end)
+    if ok and cg then
+        local probe = Instance.new("Folder")
+        local ok2 = pcall(function()
+            probe.Parent = cg
+        end)
+        pcall(function()
+            probe:Destroy()
+        end)
+        if ok2 then
+            return cg
+        end
+    end
+    local okPg, pg = pcall(function()
+        return LP:FindFirstChildOfClass("PlayerGui") or LP:WaitForChild("PlayerGui", 5)
+    end)
+    if okPg and pg then
+        return pg
+    end
+    return LP:WaitForChild("PlayerGui")
+end
+
+local function create(className, props, children)
+    local inst = Instance.new(className)
+    local parentObj = nil
+    for k, v in pairs(props or {}) do
+        if k == "Parent" then
+            parentObj = v
+        else
+            inst[k] = v
+        end
+    end
+    for _, child in ipairs(children or {}) do
+        child.Parent = inst
+    end
+    if parentObj then
+        inst.Parent = parentObj
+    end
+    return inst
+end
+
+local function circle(parent)
+    return create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = parent })
+end
+
+local function tween(inst, duration, props, style, direction)
+    if not inst then
+        return nil
+    end
+    if duration <= 0 then
+        for k, v in pairs(props) do
+            pcall(function()
+                inst[k] = v
+            end)
+        end
+        return nil
+    end
+    local ok, tw = pcall(function()
+        return TweenService:Create(
+            inst,
+            TweenInfo.new(duration, style or Enum.EasingStyle.Quad, direction or Enum.EasingDirection.Out),
+            props
+        )
+    end)
+    if ok and tw then
+        tw:Play()
+        return tw
+    end
+    for k, v in pairs(props) do
+        pcall(function()
+            inst[k] = v
+        end)
+    end
+    return nil
+end
+
+-- tema: cada propriedade recebe uma funcao (tema) -> valor
+local bindings = {}
+
+local function bind(inst, prop, fn)
+    table.insert(bindings, { inst = inst, prop = prop, fn = fn })
+    inst[prop] = fn(currentTheme())
+end
+
+local function applyTheme(animated)
+    local t = currentTheme()
+    local d = animated and 0.35 or 0
+    for _, b in ipairs(bindings) do
+        local v = b.fn(t)
+        if typeof(v) == "ColorSequence" or d <= 0 then
+            pcall(function()
+                b.inst[b.prop] = v
+            end)
+        else
+            tween(b.inst, d, { [b.prop] = v })
+        end
+    end
+end
+
+local function stroke(parent, colorFn, thickness, transparency)
+    local s = create("UIStroke", {
+        Thickness = thickness or 1,
+        Transparency = transparency or 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = parent,
+    })
+    bind(s, "Color", colorFn)
+    return s
+end
+
+-- borda dourada: faixa de brilho que gira bem devagar (UIGradient no UIStroke)
+local goldGradients = {}
+
+local function goldBorder(parent, thickness)
+    local s = create("UIStroke", {
+        Color = Color3.new(1, 1, 1), -- base branca: o gradiente multiplica a cor
+        Thickness = thickness or 2,
+        Transparency = 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = parent,
+    })
+    local g = create("UIGradient", {
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.8),
+            NumberSequenceKeypoint.new(0.5, 0),
+            NumberSequenceKeypoint.new(1, 0.8),
+        }),
+        Parent = s,
+    })
+    bind(g, "Color", function(t)
+        return ColorSequence.new({
+            ColorSequenceKeypoint.new(0, t.accent),
+            ColorSequenceKeypoint.new(0.5, t.accentHi),
+            ColorSequenceKeypoint.new(1, t.accent),
+        })
+    end)
+    table.insert(goldGradients, g)
+    return s
+end
+
+-- corta texto grande (UTF-8 seguro) para nao estourar o layout
+local function shortText(s, max)
+    s = tostring(s or "")
+    local len = utf8.len(s)
+    if not len then
+        if #s <= max then
+            return s
+        end
+        return string.sub(s, 1, math.max(1, max - 3)) .. "..."
+    end
+    if len <= max then
+        return s
+    end
+    local pos = utf8.offset(s, math.max(1, max - 2))
+    if not pos then
+        return s
+    end
+    return string.sub(s, 1, pos - 1) .. "..."
+end
+
+local function fontFace(weight, fallback)
+    local ok, f = pcall(function()
+        return Font.new("rbxasset://fonts/families/GothamSSm.json", weight)
+    end)
+    if ok and f then
+        return f
+    end
+    return Font.fromEnum(fallback)
+end
+
+local Fonts = {
+    Regular = fontFace(Enum.FontWeight.Regular, Enum.Font.Gotham),
+    Medium = fontFace(Enum.FontWeight.Medium, Enum.Font.GothamMedium),
+    Bold = fontFace(Enum.FontWeight.Bold, Enum.Font.GothamBold),
+}
+
+local function makeText(parent, props, colorFn)
+    local p = {
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        TextSize = 14,
+        FontFace = Fonts.Medium,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        Text = "",
+        Parent = parent,
+    }
+    for k, v in pairs(props or {}) do
+        p[k] = v
+    end
+    local label = create("TextLabel", p)
+    bind(label, "TextColor3", colorFn or function(t)
+        return t.text
+    end)
+    return label
+end
+
+local function httpGet(url)
+    local body = nil
+    pcall(function()
+        local req = request or http_request or (syn and syn.request) or (http and http.request)
+        if req then
+            local res = req({ Url = url, Method = "GET" })
+            body = res and res.Body
+        end
+    end)
+    if not body then
+        pcall(function()
+            body = game:HttpGet(url)
+        end)
+    end
+    return body
+end
+
+-- ------------------------------------------- layout responsivo (pixels inteiros)
+
+local owners = {}
+
+local function newOwner(wide, compact)
+    local o = { wide = wide, compact = compact or wide, s = 1, texts = {}, corners = {}, places = {} }
+    table.insert(owners, o)
+    return o
+end
+
+local function ocorner(o, parent, radius)
+    local c = create("UICorner", { CornerRadius = UDim.new(0, radius), Parent = parent })
+    table.insert(o.corners, { c, radius })
+    return c
+end
+
+local function otext(o, parent, props, base, colorFn)
+    props = props or {}
+    props.TextSize = base
+    local label = makeText(parent, props, colorFn)
+    table.insert(o.texts, { label, base })
+    return label
+end
+
+-- rect = { x, y, w, h } em unidades-base, relativo ao card.
+-- hairMode: "h" / "v" = linha de 1px nitida
+local function put(o, inst, wideRect, compactRect, hairMode)
+    inst.AnchorPoint = Vector2.new(0, 0)
+    table.insert(o.places, { inst, wideRect, compactRect or wideRect, hairMode })
+end
+
+local function layoutOwner(o, vp, useCompact)
+    local dims = useCompact and o.compact or o.wide
+    local W, H = dims[1], dims[2]
+    local s = math.clamp(math.min(vp.X * 0.94 / W, vp.Y * 0.92 / H), 0.55, 1.3)
+    o.s = s
+
+    local function px(v)
+        return math.floor(v * s + 0.5)
+    end
+
+    if o.wrap then
+        o.wrap.Size = UDim2.fromOffset(math.floor(W * s / 2 + 0.5) * 2, math.floor(H * s / 2 + 0.5) * 2)
+    end
+    for _, e in ipairs(o.texts) do
+        e[1].TextSize = math.max(9, px(e[2]))
+    end
+    for _, e in ipairs(o.corners) do
+        e[1].CornerRadius = UDim.new(0, math.max(2, px(e[2])))
+    end
+    for _, p in ipairs(o.places) do
+        local inst, hairMode = p[1], p[4]
+        local r = useCompact and p[3] or p[2]
+        inst.Position = UDim2.fromOffset(px(r[1]), px(r[2]))
+        if hairMode == "h" then
+            inst.Size = UDim2.fromOffset(px(r[3]), (r[3] > 0) and 1 or 0)
+        elseif hairMode == "v" then
+            inst.Size = UDim2.fromOffset((r[4] > 0) and 1 or 0, px(r[4]))
+        else
+            inst.Size = UDim2.fromOffset(px(r[3]), px(r[4]))
+        end
+    end
+end
+
+-- ------------------------------------------------------------ dados
+
+local PLACEHOLDER = "rbxasset://textures/ui/GuiImagePlaceholder.png"
+
+-- jogo-alvo (Sintonia RP)
+local GameData = {
+    Name = Config.FallbackName,
+    Icon = PLACEHOLDER,
+    UniverseId = nil,
+}
+
+-- jogo em que o jogador esta agora (usado na tela de indisponivel)
+local CurrentGame = {
+    Name = "Jogo desconhecido",
+    Icon = PLACEHOLDER,
+}
+
+local function avatarUrl()
+    return "rbxthumb://type=AvatarHeadShot&id=" .. tostring(LP.UserId) .. "&w=420&h=420"
+end
+
+-- Nome/icone do jogo-alvo. Nome SOMENTE via GetProductInfoAsync (e so se contiver "sintonia").
+local function fetchGameInfo()
+    local info = withTimeout(function()
+        return MarketplaceService:GetProductInfoAsync(Config.PlaceId)
+    end, 6)
+
+    local assetIcon = nil
+    if type(info) == "table" then
+        if type(info.Name) == "string" and info.Name ~= "" then
+            if string.find(string.lower(info.Name), "sintonia", 1, true) then
+                GameData.Name = info.Name
+            else
+                GameData.Name = Config.FallbackName
+            end
+        end
+        if type(info.IconImageAssetId) == "number" and info.IconImageAssetId > 0 then
+            assetIcon = "rbxthumb://type=Asset&id=" .. tostring(info.IconImageAssetId) .. "&w=150&h=150"
+        end
+    end
+
+    -- universo (so para o icone e para reconhecer o jogo; nao fornece nome)
+    if not GameData.UniverseId then
+        if game.PlaceId == Config.PlaceId then
+            GameData.UniverseId = game.GameId
+        else
+            local body = withTimeout(function()
+                return httpGet("https://apis.roblox.com/universes/v1/places/" .. tostring(Config.PlaceId) .. "/universe")
+            end, 5)
+            if body then
+                pcall(function()
+                    local decoded = HttpService:JSONDecode(body)
+                    if decoded and tonumber(decoded.universeId) then
+                        GameData.UniverseId = tonumber(decoded.universeId)
+                    end
+                end)
+            end
+        end
+    end
+
+    if GameData.UniverseId and GameData.UniverseId > 0 then
+        GameData.Icon = "rbxthumb://type=GameIcon&id=" .. tostring(GameData.UniverseId) .. "&w=256&h=256"
+    elseif assetIcon then
+        GameData.Icon = assetIcon
+    end
+end
+
+-- Nome/icone REAL do jogo onde o jogador esta agora (GetProductInfoAsync(game.PlaceId)).
+local function fetchCurrentGameInfo()
+    local info = withTimeout(function()
+        return MarketplaceService:GetProductInfoAsync(game.PlaceId)
+    end, 6)
+
+    local assetIcon = nil
+    if type(info) == "table" then
+        if type(info.Name) == "string" and info.Name ~= "" then
+            CurrentGame.Name = info.Name
+        end
+        if type(info.IconImageAssetId) == "number" and info.IconImageAssetId > 0 then
+            assetIcon = "rbxthumb://type=Asset&id=" .. tostring(info.IconImageAssetId) .. "&w=150&h=150"
+        end
+    end
+
+    if game.GameId and game.GameId > 0 then
+        CurrentGame.Icon = "rbxthumb://type=GameIcon&id=" .. tostring(game.GameId) .. "&w=256&h=256"
+    elseif assetIcon then
+        CurrentGame.Icon = assetIcon
+    end
+end
+
+local function isInTargetGame()
+    if game.PlaceId == Config.PlaceId then
+        return true
+    end
+    if GameData.UniverseId and GameData.UniverseId > 0 and game.GameId == GameData.UniverseId then
+        return true
+    end
+    return false
+end
+
+local function getDisplayName()
+    local ok, v = pcall(function()
+        return LP.DisplayName
+    end)
+    if ok and type(v) == "string" and v ~= "" then
+        return v
+    end
+    return "Jogador"
+end
+
+local function getUsername()
+    local ok, v = pcall(function()
+        return LP.Name
+    end)
+    if ok and type(v) == "string" and v ~= "" then
+        return v
+    end
+    return "player"
+end
+
+local function getPingMs()
+    local value = nil
+    pcall(function()
+        value = Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    if type(value) ~= "number" then
+        return 0
+    end
+    return math.max(0, math.floor(value + 0.5))
+end
+
+local function getMemoryMb()
+    local value = 0
+    pcall(function()
+        value = Stats:GetTotalMemoryUsageMb()
+    end)
+    if type(value) ~= "number" then
+        return 0
+    end
+    return math.max(0, math.floor(value + 0.5))
+end
+
+local function getPlatformText()
+    local touch, keyboard = false, false
+    pcall(function()
+        touch = UserInputService.TouchEnabled
+        keyboard = UserInputService.KeyboardEnabled
+    end)
+    if touch and not keyboard then
+        return "Mobile"
+    end
+    return "PC"
+end
+
+local function getPlayersText()
+    local maxP = 0
+    pcall(function()
+        maxP = Players.MaxPlayers
+    end)
+    return tostring(#Players:GetPlayers()) .. "/" .. tostring(maxP)
+end
+
+local function getServerId()
+    local jid = ""
+    pcall(function()
+        jid = tostring(game.JobId)
+    end)
+    if jid == "" then
+        return "Servidor local"
+    end
+    if #jid > 24 then
+        jid = string.sub(jid, 1, 13) .. "..." .. string.sub(jid, -6)
+    end
+    return jid
+end
+
+-- ------------------------------------------------------------ ciclo de vida
+
+local gui, blur, blurTween
+
+local function setBlur(size, duration)
+    if not blur or not blur.Parent then
+        return
+    end
+    if blurTween then
+        pcall(function()
+            blurTween:Cancel()
+        end)
+        blurTween = nil
+    end
+    blur.Enabled = true
+    local ok, tw = pcall(function()
+        return TweenService:Create(blur, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Size = size })
+    end)
+    if ok and tw then
+        blurTween = tw
+        tw:Play()
+    else
+        blur.Size = size
+    end
+end
+
+local function destroyBlur()
+    if blurTween then
+        pcall(function()
+            blurTween:Cancel()
+        end)
+        blurTween = nil
+    end
+    if blur then
+        pcall(function()
+            blur.Size = 0
+            blur.Enabled = false
+            blur:Destroy()
+        end)
+        blur = nil
+    end
+    for _, v in ipairs(Lighting:GetChildren()) do
+        if v:IsA("BlurEffect") and string.sub(v.Name, 1, 14) == "MenuLoaderBlur" then
+            pcall(function()
+                v:Destroy()
+            end)
+        end
+    end
+end
+
+local onMainScriptStarted
+
+local function shutdown()
+    if not state.alive then
+        return
+    end
+    state.alive = false
+    for _, c in ipairs(state.connections) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    table.clear(state.connections)
+    destroyBlur()
+    if gui then
+        pcall(function()
+            gui:Destroy()
+        end)
+        gui = nil
+    end
+    if env.__SintoniaUI == shutdown then
+        env.__SintoniaUI = nil
+    end
+    if env.__SintoniaReady == onMainScriptStarted then
+        env.__SintoniaReady = nil
+    end
+end
+
+env.__SintoniaUI = shutdown
+
+-- --------------------------------------------------- fade sem CanvasGroup
+
+local activeFades = {}
+
+local function snapshot(container)
+    local list = {}
+    local function consider(o)
+        if o:IsA("GuiObject") then
+            if o.BackgroundTransparency < 1 then
+                table.insert(list, { o, "BackgroundTransparency", o.BackgroundTransparency })
+            end
+            if o:IsA("TextLabel") or o:IsA("TextButton") or o:IsA("TextBox") then
+                if o.TextTransparency < 1 then
+                    table.insert(list, { o, "TextTransparency", o.TextTransparency })
+                end
+            elseif o:IsA("ImageLabel") or o:IsA("ImageButton") then
+                if o.ImageTransparency < 1 then
+                    table.insert(list, { o, "ImageTransparency", o.ImageTransparency })
+                end
+            end
+        elseif o:IsA("UIStroke") then
+            table.insert(list, { o, "Transparency", o.Transparency })
+        end
+    end
+    consider(container)
+    for _, d in ipairs(container:GetDescendants()) do
+        consider(d)
+    end
+    return list
+end
+
+local function applyList(list, a)
+    for _, e in ipairs(list) do
+        pcall(function()
+            e[1][e[2]] = 1 - (1 - e[3]) * a
+        end)
+    end
+end
+
+local function fadeList(list, from, to, duration, delay, onDone)
+    applyList(list, from)
+    table.insert(activeFades, {
+        list = list,
+        from = from,
+        to = to,
+        dur = duration,
+        t0 = os.clock() + (delay or 0),
+        onDone = onDone,
+    })
+end
+
+-- --------------------------------------------------------------------- GUI
+
+gui = create("ScreenGui", {
+    Name = "SintoniaUI_" .. tostring(math.random(100000, 999999)),
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    DisplayOrder = 10000,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+gui.Parent = resolveParent()
+
+do
+    local b = Instance.new("BlurEffect")
+    b.Name = "MenuLoaderBlur_Sintonia"
+    b.Size = 0
+    b.Enabled = true
+    b.Parent = Lighting
+    blur = b
+end
+
+local root = create("Frame", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    Parent = gui,
+})
+
+local background = create("Frame", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 0.35,
+    BorderSizePixel = 0,
+    Active = true,
+    Parent = root,
+})
+bind(background, "BackgroundColor3", function(t)
+    return t.bg
+end)
+
+-- ------------------------------------------------------------------ CARDS
+
+local function newCard(wide, compact)
+    local o = newOwner(wide, compact)
+
+    local wrap = create("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(wide[1], wide[2]),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+        ZIndex = 5,
+        Parent = root,
+    })
+    o.wrap = wrap
+
+    local card = create("Frame", {
+        Size = UDim2.fromScale(1, 1),
+        BorderSizePixel = 0,
+        Parent = wrap,
+    })
+    bind(card, "BackgroundColor3", function(t)
+        return t.card
+    end)
+    ocorner(o, card, 18)
+    goldBorder(card, 2)
+
+    o.block = create("Frame", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Parent = card,
+    })
+    o.card = card
+    return o
+end
+
+local function revealCard(o)
+    o.wrap.Visible = true
+    o.wrap.Position = UDim2.new(0.5, 0, 0.5, 14)
+    tween(o.wrap, 0.6, { Position = UDim2.fromScale(0.5, 0.5) }, Enum.EasingStyle.Quint)
+    fadeList(snapshot(o.wrap), 0, 1, 0.45, 0)
+    state.cardFxAt = os.clock() + 0.7
+end
+
+local function hair(o, parent, wideRect, compactRect, mode)
+    local f = create("Frame", {
+        BorderSizePixel = 0,
+        Parent = parent,
+    })
+    bind(f, "BackgroundColor3", function(t)
+        return t.line
+    end)
+    put(o, f, wideRect, compactRect, mode)
+    return f
+end
+
+local function dimText(o, parent, text, size, wideRect, compactRect, align)
+    local l = otext(o, parent, {
+        Text = text,
+        FontFace = Fonts.Regular,
+        TextXAlignment = align or Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    }, size, function(t)
+        return t.dim
+    end)
+    put(o, l, wideRect, compactRect)
+    return l
+end
+
+-- ---------------------------------------------------------- botoes de canto
+
+local toggles = {}
+local toggleTheme
+
+local function makeToggle(o, parent, wideRect, compactRect)
+    local btn = create("TextButton", {
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        Parent = parent,
+    })
+    bind(btn, "BackgroundColor3", function(t)
+        return t.soft
+    end)
+    ocorner(o, btn, 10)
+    local bs = stroke(btn, function(t)
+        return t.line
+    end, 1, 0)
+    put(o, btn, wideRect, compactRect)
+
+    local icon = create("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromScale(0.56, 0.56),
+        BackgroundTransparency = 1,
+        Parent = btn,
+    })
+    local sun = create("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromScale(0.38, 0.38),
+        BorderSizePixel = 0,
+        Parent = icon,
+    })
+    circle(sun)
+    bind(sun, "BackgroundColor3", function(t)
+        return t.accent
+    end)
+    local rays = {}
+    for i = 0, 7 do
+        local ray = create("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromScale(0.5 + math.cos(math.rad(i * 45)) * 0.44, 0.5 + math.sin(math.rad(i * 45)) * 0.44),
+            Size = UDim2.fromScale(0.13, 0.13),
+            BorderSizePixel = 0,
+            Parent = icon,
+        })
+        circle(ray)
+        bind(ray, "BackgroundColor3", function(t)
+            return t.accent
+        end)
+        table.insert(rays, ray)
+    end
+    local moon = create("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.46, 0.54),
+        Size = UDim2.fromScale(0.86, 0.86),
+        BorderSizePixel = 0,
+        Visible = false,
+        Parent = icon,
+    })
+    circle(moon)
+    bind(moon, "BackgroundColor3", function(t)
+        return t.accent
+    end)
+    local cut = create("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.7, 0.34),
+        Size = UDim2.fromScale(0.68, 0.68),
+        BorderSizePixel = 0,
+        Visible = false,
+        ZIndex = 2,
+        Parent = icon,
+    })
+    circle(cut)
+    bind(cut, "BackgroundColor3", function(t)
+        return t.soft
+    end)
+
+    btn.MouseEnter:Connect(function()
+        tween(bs, 0.15, { Color = currentTheme().accent })
+    end)
+    btn.MouseLeave:Connect(function()
+        tween(bs, 0.15, { Color = currentTheme().line })
+    end)
+    btn.MouseButton1Click:Connect(function()
+        toggleTheme()
+    end)
+
+    table.insert(toggles, { icon = icon, sun = sun, rays = rays, moon = moon, cut = cut })
+    return btn
+end
+
+local function setToggleIcons()
+    local isDark = state.theme == "Dark"
+    for _, tg in ipairs(toggles) do
+        tg.sun.Visible = isDark
+        for _, r in ipairs(tg.rays) do
+            r.Visible = isDark
+        end
+        tg.moon.Visible = not isDark
+        tg.cut.Visible = not isDark
+    end
+end
+
+toggleTheme = function()
+    state.theme = (state.theme == "Dark") and "Light" or "Dark"
+    for _, tg in ipairs(toggles) do
+        tween(tg.icon, 0.45, { Rotation = tg.icon.Rotation + 180 }, Enum.EasingStyle.Back)
+    end
+    task.delay(0.16, function()
+        if state.alive then
+            setToggleIcons()
+        end
+    end)
+    applyTheme(true)
+end
+
+-- botao "X": nao fecha; chama onClick (esconde o card e mostra o aviso)
+local function makeClose(o, parent, wideRect, compactRect, onClick)
+    local btn = create("TextButton", {
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        Parent = parent,
+    })
+    bind(btn, "BackgroundColor3", function(t)
+        return t.soft
+    end)
+    ocorner(o, btn, 10)
+    local bs = stroke(btn, function(t)
+        return t.line
+    end, 1, 0)
+    put(o, btn, wideRect, compactRect)
+
+    local bars = {}
+    for _, rot in ipairs({ 45, -45 }) do
+        local bar = create("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromScale(0.5, 0.5),
+            Size = UDim2.new(0.44, 0, 0, 2),
+            Rotation = rot,
+            BorderSizePixel = 0,
+            Parent = btn,
+        })
+        circle(bar)
+        bind(bar, "BackgroundColor3", function(t)
+            return t.sub
+        end)
+        table.insert(bars, bar)
+    end
+
+    btn.MouseEnter:Connect(function()
+        tween(bs, 0.15, { Color = currentTheme().danger })
+        for _, b in ipairs(bars) do
+            tween(b, 0.15, { BackgroundColor3 = currentTheme().danger })
+        end
+    end)
+    btn.MouseLeave:Connect(function()
+        tween(bs, 0.15, { Color = currentTheme().line })
+        for _, b in ipairs(bars) do
+            tween(b, 0.15, { BackgroundColor3 = currentTheme().sub })
+        end
+    end)
+    btn.MouseButton1Click:Connect(function()
+        if onClick then
+            onClick()
+        end
+    end)
+    return btn
+end
+
+-- ---------------------------------------------------------------- LOADING
+-- card horizontal: spinner | titulo + status | porcentagem, barra embaixo
+
+local lc = newCard({ 340, 118 })
+local lb = lc.block
+
+local ringHolder = create("Frame", {
+    BackgroundTransparency = 1,
+    Parent = lb,
+})
+put(lc, ringHolder, { 28, 26, 40, 40 })
+
+local ringTrack = create("Frame", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    Parent = ringHolder,
+})
+circle(ringTrack)
+stroke(ringTrack, function(t)
+    return t.line
+end, 3, 0)
+
+local arc = create("Frame", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    Parent = ringHolder,
+})
+circle(arc)
+local arcStroke = create("UIStroke", {
+    Color = Color3.new(1, 1, 1),
+    Thickness = 3,
+    Transparency = 0,
+    ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    Parent = arc,
+})
+local arcGrad = create("UIGradient", {
+    Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0),
+        NumberSequenceKeypoint.new(0.45, 0.1),
+        NumberSequenceKeypoint.new(0.75, 1),
+        NumberSequenceKeypoint.new(1, 1),
+    }),
+    Parent = arcStroke,
+})
+bind(arcGrad, "Color", function(t)
+    return ColorSequence.new(t.accent)
+end)
+
+local loadTitle = otext(lc, lb, {
+    Text = Config.FallbackName,
+    FontFace = Fonts.Medium,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 16)
+put(lc, loadTitle, { 84, 26, 170, 22 })
+
+local statusLabel = otext(lc, lb, {
+    Text = "Preparando interface...",
+    FontFace = Fonts.Regular,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 12, function(t)
+    return t.sub
+end)
+put(lc, statusLabel, { 84, 49, 228, 18 })
+
+local percentLabel = otext(lc, lb, {
+    Text = "0%",
+    FontFace = Fonts.Medium,
+    TextXAlignment = Enum.TextXAlignment.Right,
+}, 14)
+put(lc, percentLabel, { 252, 26, 60, 22 })
+
+local barBg = create("Frame", {
+    BorderSizePixel = 0,
+    Parent = lb,
+})
+circle(barBg)
+bind(barBg, "BackgroundColor3", function(t)
+    return t.track
+end)
+put(lc, barBg, { 28, 88, 284, 4 })
+
+local barFill = create("Frame", {
+    Size = UDim2.new(0, 0, 1, 0),
+    BorderSizePixel = 0,
+    Parent = barBg,
+})
+circle(barFill)
+bind(barFill, "BackgroundColor3", function(t)
+    return t.accent
+end)
+
+-- ------------------------------------------------------------------- HUB
+
+local hub = newCard({ 680, 376 }, { 360, 620 })
+local hb = hub.block
+
+-- coluna esquerda: avatar + boas-vindas
+local avatarRing = create("Frame", {
+    BackgroundTransparency = 1,
+    Parent = hb,
+})
+circle(avatarRing)
+stroke(avatarRing, function(t)
+    return t.accent
+end, 1.5, 0.3)
+put(hub, avatarRing, { 63, 44, 106, 106 }, { 132, 30, 96, 96 })
+
+local avatar = create("ImageLabel", {
+    BorderSizePixel = 0,
+    Image = avatarUrl(),
+    ScaleType = Enum.ScaleType.Crop,
+    Parent = hb,
+})
+circle(avatar)
+bind(avatar, "BackgroundColor3", function(t)
+    return t.avatarBg
+end)
+put(hub, avatar, { 68, 49, 96, 96 }, { 138, 36, 84, 84 })
+
+dimText(
+    hub, hb, "Bem-vindo,", 11,
+    { 16, 166, 200, 14 }, { 20, 136, 320, 14 }, Enum.TextXAlignment.Center
+)
+
+local nameLabel = otext(hub, hb, {
+    Text = shortText(getDisplayName(), 20),
+    TextXAlignment = Enum.TextXAlignment.Center,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 20)
+put(hub, nameLabel, { 16, 182, 200, 26 }, { 20, 152, 320, 26 })
+
+local userLabel = otext(hub, hb, {
+    Text = "@" .. shortText(getUsername(), 24),
+    FontFace = Fonts.Regular,
+    TextXAlignment = Enum.TextXAlignment.Center,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 12, function(t)
+    return t.sub
+end)
+put(hub, userLabel, { 16, 210, 200, 18 }, { 20, 180, 320, 18 })
+
+-- chip "Plataforma: PC / Mobile"
+local chip = create("Frame", {
+    BorderSizePixel = 0,
+    Parent = hb,
+})
+ocorner(hub, chip, 12)
+bind(chip, "BackgroundColor3", function(t)
+    return t.soft
+end)
+stroke(chip, function(t)
+    return t.line
+end, 1, 0)
+put(hub, chip, { 52, 240, 128, 24 }, { 116, 208, 128, 24 })
+
+local chipText = otext(hub, chip, {
+    Size = UDim2.fromScale(1, 1),
+    Text = "Plataforma: " .. getPlatformText(),
+    FontFace = Fonts.Medium,
+    TextXAlignment = Enum.TextXAlignment.Center,
+}, 11, function(t)
+    return t.sub
+end)
+
+local versionLabel = dimText(
+    hub, hb, Config.Version .. "  |  " .. shortText(GameData.Name, 24), 11,
+    { 16, 336, 200, 16 }, { 20, 592, 320, 16 }, Enum.TextXAlignment.Center
+)
+
+-- divisores
+hair(hub, hb, { 232, 32, 1, 312 }, { 0, 0, 0, 0 }, "v") -- vertical (layout largo)
+hair(hub, hb, { 0, 0, 0, 0 }, { 28, 246, 304, 1 }, "h") -- horizontal (celular)
+
+-- coluna direita
+local headerLabel = otext(hub, hb, {
+    Text = "Painel do jogador",
+    FontFace = Fonts.Medium,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 18)
+put(hub, headerLabel, { 264, 26, 290, 26 }, { 28, 262, 270, 24 })
+
+local liveDot = create("Frame", {
+    BorderSizePixel = 0,
+    Parent = hb,
+})
+circle(liveDot)
+bind(liveDot, "BackgroundColor3", function(t)
+    return t.success
+end)
+put(hub, liveDot, { 264, 64, 7, 7 }, { 28, 296, 7, 7 })
+
+local liveLabel = otext(hub, hb, {
+    Text = "Sessão ativa",
+    FontFace = Fonts.Regular,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 12, function(t)
+    return t.sub
+end)
+put(hub, liveLabel, { 278, 58, 290, 18 }, { 42, 290, 290, 18 })
+
+makeToggle(hub, hb, { 576, 22, 32, 32 }, { 268, 16, 32, 32 })
+
+-- o clique do X e ligado mais abaixo (precisa da caixa de aviso)
+local closeAction = function() end
+makeClose(hub, hb, { 616, 22, 32, 32 }, { 312, 16, 32, 32 }, function()
+    closeAction()
+end)
+
+hair(hub, hb, { 264, 92, 384, 1 }, { 28, 324, 304, 1 }, "h")
+
+-- estatisticas: Jogadores | Ping | FPS
+dimText(hub, hb, "Jogadores", 11, { 264, 108, 120, 14 }, { 28, 340, 96, 14 })
+local playersVal = otext(hub, hb, { Text = "--", FontFace = Fonts.Medium }, 22)
+put(hub, playersVal, { 264, 124, 120, 30 }, { 28, 356, 96, 30 })
+
+hair(hub, hb, { 392, 108, 1, 46 }, { 129, 340, 1, 46 }, "v")
+
+dimText(hub, hb, "Ping", 11, { 408, 108, 104, 14 }, { 145, 340, 80, 14 })
+local pingVal = otext(hub, hb, { Text = "--", FontFace = Fonts.Medium }, 22)
+put(hub, pingVal, { 408, 124, 104, 30 }, { 145, 356, 80, 30 })
+
+hair(hub, hb, { 520, 108, 1, 46 }, { 230, 340, 1, 46 }, "v")
+
+dimText(hub, hb, "FPS", 11, { 536, 108, 112, 14 }, { 246, 340, 86, 14 })
+local fpsVal = otext(hub, hb, { Text = "--", FontFace = Fonts.Medium }, 22)
+put(hub, fpsVal, { 536, 124, 112, 30 }, { 246, 356, 86, 30 })
+
+hair(hub, hb, { 264, 172, 384, 1 }, { 28, 402, 304, 1 }, "h")
+
+-- linha do jogo (jogo-alvo: Sintonia RP)
+local gameIcon = create("ImageLabel", {
+    BorderSizePixel = 0,
+    Image = GameData.Icon,
+    ScaleType = Enum.ScaleType.Crop,
+    Parent = hb,
+})
+ocorner(hub, gameIcon, 10)
+bind(gameIcon, "BackgroundColor3", function(t)
+    return t.avatarBg
+end)
+stroke(gameIcon, function(t)
+    return t.line
+end, 1, 0)
+put(hub, gameIcon, { 264, 188, 44, 44 }, { 28, 418, 44, 44 })
+
+dimText(hub, hb, "Jogo atual", 11, { 320, 189, 328, 14 }, { 84, 419, 248, 14 })
+local gameNameLabel = otext(hub, hb, {
+    Text = GameData.Name,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 15)
+put(hub, gameNameLabel, { 320, 205, 328, 22 }, { 84, 435, 248, 22 })
+
+hair(hub, hb, { 264, 248, 384, 1 }, { 28, 478, 304, 1 }, "h")
+
+-- ID do servidor
+dimText(hub, hb, "ID do servidor", 11, { 264, 264, 384, 14 }, { 28, 494, 304, 14 })
+local serverVal = otext(hub, hb, {
+    Text = getServerId(),
+    FontFace = Fonts.Regular,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 13)
+put(hub, serverVal, { 264, 280, 384, 20 }, { 28, 510, 304, 18 })
+
+-- linha de status: mensagens rotativas de carregamento de modulos
+hair(hub, hb, { 264, 316, 384, 1 }, { 28, 540, 304, 1 }, "h")
+
+local modDot = create("Frame", {
+    BorderSizePixel = 0,
+    Parent = hb,
+})
+circle(modDot)
+bind(modDot, "BackgroundColor3", function(t)
+    return t.accent
+end)
+put(hub, modDot, { 264, 339, 7, 7 }, { 28, 565, 7, 7 })
+
+local modulesLabel = otext(hub, hb, {
+    Text = ModuleMessages[1],
+    FontFace = Fonts.Regular,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 12, function(t)
+    return t.sub
+end)
+put(hub, modulesLabel, { 278, 333, 370, 18 }, { 42, 559, 290, 18 })
+
+-- ------------------------------------------------------ TELA: INDISPONIVEL
+-- selo "!" + titulo + mensagem + jogo disponivel + contagem regressiva (kick em 5s)
+
+local off = newCard({ 400, 322 })
+local ob = off.block
+
+makeToggle(off, ob, { 352, 16, 32, 32 })
+
+local badge = create("Frame", {
+    BorderSizePixel = 0,
+    Parent = ob,
+})
+circle(badge)
+bind(badge, "BackgroundColor3", function(t)
+    return t.dangerBg
+end)
+put(off, badge, { 178, 36, 44, 44 })
+
+local badgeMark = otext(off, ob, {
+    Text = "!",
+    FontFace = Fonts.Bold,
+    TextXAlignment = Enum.TextXAlignment.Center,
+}, 22, function(t)
+    return t.danger
+end)
+put(off, badgeMark, { 178, 36, 44, 44 })
+
+local offTitle = otext(off, ob, {
+    Text = "Jogo indisponível",
+    TextXAlignment = Enum.TextXAlignment.Center,
+}, 20)
+put(off, offTitle, { 20, 92, 360, 28 })
+
+local offMsg = otext(off, ob, {
+    Text = "Você não está no " .. shortText(GameData.Name, 32) .. ".\nEntre no jogo para continuar.",
+    FontFace = Fonts.Regular,
+    TextXAlignment = Enum.TextXAlignment.Center,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    TextWrapped = true,
+}, 13, function(t)
+    return t.sub
+end)
+put(off, offMsg, { 40, 124, 320, 40 })
+
+local gameBox = create("Frame", {
+    BorderSizePixel = 0,
+    Parent = ob,
+})
+ocorner(off, gameBox, 12)
+bind(gameBox, "BackgroundColor3", function(t)
+    return t.soft
+end)
+stroke(gameBox, function(t)
+    return t.line
+end, 1, 0)
+put(off, gameBox, { 32, 178, 336, 68 })
+
+local offIcon = create("ImageLabel", {
+    BorderSizePixel = 0,
+    Image = CurrentGame.Icon,
+    ScaleType = Enum.ScaleType.Crop,
+    Parent = ob,
+})
+ocorner(off, offIcon, 10)
+bind(offIcon, "BackgroundColor3", function(t)
+    return t.avatarBg
+end)
+stroke(offIcon, function(t)
+    return t.line
+end, 1, 0)
+put(off, offIcon, { 44, 190, 44, 44 })
+
+dimText(off, ob, "Jogo disponível", 11, { 100, 192, 250, 14 })
+local offGameName = otext(off, ob, {
+    Text = CurrentGame.Name,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 15)
+put(off, offGameName, { 100, 208, 250, 22 })
+
+local kickLabel = otext(off, ob, {
+    Text = "",
+    FontFace = Fonts.Regular,
+    TextXAlignment = Enum.TextXAlignment.Center,
+}, 12, function(t)
+    return t.sub
+end)
+put(off, kickLabel, { 32, 266, 336, 18 })
+
+local kickBarBg = create("Frame", {
+    BorderSizePixel = 0,
+    Parent = ob,
+})
+circle(kickBarBg)
+bind(kickBarBg, "BackgroundColor3", function(t)
+    return t.track
+end)
+put(off, kickBarBg, { 60, 292, 280, 3 })
+
+local kickBarFill = create("Frame", {
+    Size = UDim2.new(1, 0, 1, 0),
+    BorderSizePixel = 0,
+    Parent = kickBarBg,
+})
+circle(kickBarFill)
+bind(kickBarFill, "BackgroundColor3", function(t)
+    return t.danger
+end)
+
+-- ------------------------------------------ CAIXA DE AVISO (botao X do hub)
+-- aparece por 10s com barra de progresso e some sozinha
+
+local msg = newCard({ 360, 112 }, { 300, 112 })
+local mb = msg.block
+
+local msgTitle = otext(msg, mb, {
+    Text = "Aguarde",
+    FontFace = Fonts.Medium,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, 15)
+put(msg, msgTitle, { 24, 18, 312, 22 }, { 24, 18, 252, 22 })
+
+local msgText = otext(msg, mb, {
+    Text = "O script ainda não carregou por completo. Aguarde.",
+    FontFace = Fonts.Regular,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+}, 12, function(t)
+    return t.sub
+end)
+put(msg, msgText, { 24, 44, 312, 36 }, { 24, 44, 252, 36 })
+
+local msgBarBg = create("Frame", {
+    BorderSizePixel = 0,
+    Parent = mb,
+})
+circle(msgBarBg)
+bind(msgBarBg, "BackgroundColor3", function(t)
+    return t.track
+end)
+put(msg, msgBarBg, { 24, 92, 312, 3 }, { 24, 92, 252, 3 })
+
+local msgBarFill = create("Frame", {
+    Size = UDim2.new(1, 0, 1, 0),
+    BorderSizePixel = 0,
+    Parent = msgBarBg,
+})
+circle(msgBarFill)
+bind(msgBarFill, "BackgroundColor3", function(t)
+    return t.accent
+end)
+
+-- ---------------------------------------------------- PILULA DE STATUS (hub)
+-- "Conectado ao [jogo] · 111 FPS · 842 MB", pequena e arredondada, embaixo da tela
+
+local isCompact = false
+local fpsShown = -1
+
+local pill = create("Frame", {
+    AnchorPoint = Vector2.new(0.5, 1),
+    Position = UDim2.new(0.5, 0, 1, -18),
+    Size = UDim2.fromOffset(0, 26),
+    AutomaticSize = Enum.AutomaticSize.X,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 6,
+    Parent = root,
+})
+circle(pill)
+bind(pill, "BackgroundColor3", function(t)
+    return t.card
+end)
+stroke(pill, function(t)
+    return t.line
+end, 1, 0)
+create("UIPadding", {
+    PaddingLeft = UDim.new(0, 12),
+    PaddingRight = UDim.new(0, 14),
+    Parent = pill,
+})
+create("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal,
+    VerticalAlignment = Enum.VerticalAlignment.Center,
+    SortOrder = Enum.SortOrder.LayoutOrder,
+    Padding = UDim.new(0, 7),
+    Parent = pill,
+})
+
+local pillDot = create("Frame", {
+    Size = UDim2.fromOffset(7, 7),
+    BorderSizePixel = 0,
+    LayoutOrder = 1,
+    Parent = pill,
+})
+circle(pillDot)
+bind(pillDot, "BackgroundColor3", function(t)
+    return t.success
+end)
+
+local pillLabel = makeText(pill, {
+    Size = UDim2.new(0, 0, 1, 0),
+    AutomaticSize = Enum.AutomaticSize.X,
+    Text = "",
+    TextSize = 12,
+    FontFace = Fonts.Medium,
+    LayoutOrder = 2,
+}, function(t)
+    return t.sub
+end)
+
+local function updatePill()
+    local name = shortText(GameData.Name, isCompact and 16 or 28)
+    local fps = (fpsShown >= 0) and tostring(fpsShown) or "--"
+    pillLabel.Text = "Conectado ao " .. name .. "  ·  " .. fps .. " FPS  ·  " .. tostring(getMemoryMb()) .. " MB"
+end
+
+-- ------------------------------------------------------------- responsivo
+
+local function fit()
+    local cam = Workspace.CurrentCamera
+    if not cam then
+        return
+    end
+    local vp = cam.ViewportSize
+    if vp.X < 10 or vp.Y < 10 then
+        return
+    end
+    local compact = vp.X < 640 or (vp.X / vp.Y) < 1.0
+    isCompact = compact
+    for _, o in ipairs(owners) do
+        layoutOwner(o, vp, compact)
+    end
+    pillLabel.TextSize = compact and 11 or 12
+    updatePill()
+end
+
+fit()
+do
+    local cam = Workspace.CurrentCamera
+    if cam then
+        table.insert(state.connections, cam:GetPropertyChangedSignal("ViewportSize"):Connect(fit))
+    end
+    table.insert(state.connections, Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+        task.wait(0.05)
+        fit()
+        local newCam = Workspace.CurrentCamera
+        if newCam then
+            table.insert(state.connections, newCam:GetPropertyChangedSignal("ViewportSize"):Connect(fit))
+        end
+    end))
+end
+
+-- ------------------------------------------------------------- interacoes
+
+-- snapshots feitos com tudo visivel, para o fade de ida e volta do hub
+local hubSnap, pillSnap
+local msgSnap = snapshot(msg.wrap)
+local waitActive = false
+
+-- botao X: esconde o card, mostra o aviso por 10s e traz o card de volta
+closeAction = function()
+    if waitActive or not state.alive or state.closing or not hubSnap or not pillSnap then
+        return
+    end
+    waitActive = true
+    state.hubHidden = true
+
+    fadeList(hubSnap, 1, 0, 0.25, 0)
+    fadeList(pillSnap, 1, 0, 0.25, 0)
+
+    task.spawn(function()
+        task.wait(0.4)
+        if not state.alive then
+            return
+        end
+        hub.wrap.Visible = false
+        pill.Visible = false
+
+        -- caixa de aviso
+        msg.wrap.Visible = true
+        msg.wrap.Position = UDim2.new(0.5, 0, 0.5, 14)
+        tween(msg.wrap, 0.45, { Position = UDim2.fromScale(0.5, 0.5) }, Enum.EasingStyle.Quint)
+        fadeList(msgSnap, 0, 1, 0.3, 0)
+        msgBarFill.Size = UDim2.new(1, 0, 1, 0)
+        state.waitUntil = os.clock() + Config.WaitBoxSeconds
+
+        while state.alive and state.waitUntil and os.clock() < state.waitUntil do
+            task.wait(0.1)
+        end
+        if not state.alive then
+            return
+        end
+        state.waitUntil = nil
+
+        fadeList(msgSnap, 1, 0, 0.3, 0)
+        task.wait(0.4)
+        if not state.alive then
+            return
+        end
+        msg.wrap.Visible = false
+
+        -- card volta
+        hub.wrap.Visible = true
+        pill.Visible = true
+        hub.wrap.Position = UDim2.new(0.5, 0, 0.5, 14)
+        tween(hub.wrap, 0.5, { Position = UDim2.fromScale(0.5, 0.5) }, Enum.EasingStyle.Quint)
+        fadeList(hubSnap, 0, 1, 0.4, 0)
+        fadeList(pillSnap, 0, 1, 0.4, 0)
+        state.hubHidden = false
+        waitActive = false
+    end)
+end
+
+-- fechamento real (nao ligado a nenhum botao): use pelo script principal, se quiser
+local function closeUI()
+    if state.closing then
+        return
+    end
+    state.closing = true
+    setBlur(0, 0.4)
+    fadeList(snapshot(root), 1, 0, 0.4, 0, shutdown)
+end
+
+-- INTEGRACAO FUTURA: iniciar aqui o script de AutoRevista/AutoTroca; quando iniciar, parar as mensagens rotativas.
+-- O script futuro pode avisar o hub chamando getgenv().__SintoniaReady().
+onMainScriptStarted = function()
+    state.modulesActive = false
+    if state.alive then
+        modulesLabel.Text = "Script principal iniciado."
+        -- (opcional) closeUI() para fechar o painel depois de iniciar
+    end
+end
+env.__SintoniaReady = onMainScriptStarted
+
+-- kick (jogo indisponivel): LocalPlayer:Kick, plano B encerra o jogo
+local function kickPlayer()
+    if state.kicked then
+        return
+    end
+    state.kicked = true
+    kickLabel.Text = "Desconectando..."
+    local ok = pcall(function()
+        LP:Kick(Config.KickMessage)
+    end)
+    if not ok then
+        pcall(function()
+            game:Shutdown()
+        end)
+    end
+end
+
+-- ------------------------------------------------------------- animacao
+
+local displayed, target = 0, 0
+local t0 = os.clock()
+local fpsFrames, fpsTime = 0, 0
+
+table.insert(state.connections, RunService.RenderStepped:Connect(function(dt)
+    if not state.alive then
+        return
+    end
+    if not gui or not gui.Parent then
+        shutdown()
+        return
+    end
+
+    local clock = os.clock()
+    local now = clock - t0
+
+    -- fades (em ordem de criacao: o mais novo sempre vence)
+    local i = 1
+    while i <= #activeFades do
+        local f = activeFades[i]
+        local p = (clock - f.t0) / f.dur
+        if p >= 0 then
+            p = math.min(1, p)
+            local eased = 1 - (1 - p) ^ 3
+            applyList(f.list, f.from + (f.to - f.from) * eased)
+            if p >= 1 then
+                table.remove(activeFades, i)
+                if f.onDone then
+                    task.defer(f.onDone)
+                end
+            else
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+    end
+
+    -- borda dourada girando devagar (~28 graus/s)
+    for idx, g in ipairs(goldGradients) do
+        g.Rotation = (now * 28 + idx * 60) % 360
+    end
+
+    if state.closing then
+        return
+    end
+
+    -- FPS (media a cada 0.5s) + pilula
+    fpsFrames = fpsFrames + 1
+    fpsTime = fpsTime + dt
+    if fpsTime >= 0.5 then
+        fpsShown = math.floor(fpsFrames / fpsTime + 0.5)
+        fpsFrames, fpsTime = 0, 0
+        fpsVal.Text = tostring(fpsShown)
+        updatePill()
+    end
+
+    -- loading
+    arc.Rotation = (now * 240) % 360
+    if displayed < target then
+        displayed = math.min(target, displayed + math.max((target - displayed) * dt * 4.5, dt * 0.02))
+        barFill.Size = UDim2.new(displayed, 0, 1, 0)
+        percentLabel.Text = tostring(math.floor(displayed * 100 + 0.5)) .. "%"
+    end
+
+    -- barra da caixa de aviso (10s)
+    if state.waitUntil then
+        local remaining = state.waitUntil - clock
+        msgBarFill.Size = UDim2.new(math.clamp(remaining / Config.WaitBoxSeconds, 0, 1), 0, 1, 0)
+    end
+
+    -- pulso suave dos indicadores (so com o hub visivel)
+    if clock >= state.cardFxAt and not state.hubHidden then
+        local pulse = 0.5 + 0.5 * math.sin(now * 2.4)
+        local tr = 0.5 * (1 - pulse)
+        liveDot.BackgroundTransparency = tr
+        pillDot.BackgroundTransparency = tr
+        if state.modulesActive then
+            modDot.BackgroundTransparency = tr
+        else
+            modDot.BackgroundTransparency = 0
+        end
+    end
+
+    -- mensagens rotativas (uma a cada ~2s) enquanto o script principal nao inicia
+    if state.modulesActive and state.modulesStart and not state.hubHidden then
+        local idx = math.floor((clock - state.modulesStart) / Config.ModuleMessageInterval) % #ModuleMessages + 1
+        if idx ~= state.modulesIdx then
+            state.modulesIdx = idx
+            modulesLabel.Text = ModuleMessages[idx]
+        end
+    end
+
+    -- contagem regressiva do kick
+    if state.kickAt and not state.kicked then
+        local remaining = state.kickAt - clock
+        kickBarFill.Size = UDim2.new(math.clamp(remaining / Config.KickDelay, 0, 1), 0, 1, 0)
+        local txt = "Você será desconectado em " .. tostring(math.max(0, math.ceil(remaining))) .. "s"
+        if kickLabel.Text ~= txt then
+            kickLabel.Text = txt
+        end
+        if remaining <= 0 then
+            kickPlayer()
+        end
+    end
+end))
+
+-- --------------------------------------------------------- refresh de dados
+
+local function applyGameToUI()
+    -- hub / loading / pilula: jogo-alvo
+    gameNameLabel.Text = GameData.Name
+    gameIcon.Image = GameData.Icon
+    loadTitle.Text = GameData.Name
+    versionLabel.Text = Config.Version .. "  |  " .. shortText(GameData.Name, 24)
+    -- tela de indisponivel: mensagem com o jogo-alvo; caixa com o jogo real atual
+    offMsg.Text = "Você não está no " .. shortText(GameData.Name, 32) .. ".\nEntre no jogo para continuar."
+    offGameName.Text = CurrentGame.Name
+    offIcon.Image = CurrentGame.Icon
+    updatePill()
+end
+
+local function refreshIdentity()
+    nameLabel.Text = shortText(getDisplayName(), 20)
+    userLabel.Text = "@" .. shortText(getUsername(), 24)
+end
+
+local function refreshAvatars()
+    avatar.Image = avatarUrl()
+end
+
+local function refreshStats()
+    playersVal.Text = getPlayersText()
+    pingVal.Text = tostring(getPingMs()) .. " ms"
+    serverVal.Text = getServerId()
+    chipText.Text = "Plataforma: " .. getPlatformText()
+end
+
+local function refreshGame()
+    fetchGameInfo()
+    if state.alive then
+        applyGameToUI()
+    end
+end
+
+table.insert(state.connections, Players.PlayerAdded:Connect(function()
+    if state.alive then
+        pcall(refreshStats)
+    end
+end))
+table.insert(state.connections, Players.PlayerRemoving:Connect(function()
+    task.defer(function()
+        if state.alive then
+            pcall(refreshStats)
+        end
+    end)
+end))
+pcall(function()
+    table.insert(state.connections, LP:GetPropertyChangedSignal("DisplayName"):Connect(function()
+        if state.alive then
+            pcall(refreshIdentity)
+        end
+    end))
+end)
+
+-- ------------------------------------------------------------------ telas
+
+local function leaveLoading()
+    fadeList(snapshot(lc.wrap), 1, 0, 0.3, 0)
+    task.wait(0.3)
+    lc.wrap.Visible = false
+end
+
+local function showHub()
+    refreshStats()
+    applyGameToUI()
+    setBlur(Config.BlurUI, 0.8)
+    leaveLoading()
+    if not state.alive then
+        return
+    end
+
+    -- snapshots com tudo visivel (usados pelo botao X)
+    hubSnap = snapshot(hub.wrap)
+    pill.Visible = true
+    pillSnap = snapshot(pill)
+    pill.Visible = false
+
+    revealCard(hub)
+
+    -- pilula de status (aparece logo depois do card)
+    pill.Visible = true
+    pill.Position = UDim2.new(0.5, 0, 1, 0)
+    tween(pill, 0.6, { Position = UDim2.new(0.5, 0, 1, -18) }, Enum.EasingStyle.Quint)
+    fadeList(pillSnap, 0, 1, 0.45, 0.2)
+
+    -- mensagens rotativas comecam junto com o hub
+    state.modulesStart = os.clock()
+
+    task.spawn(function()
+        local ticks = 0
+        while state.alive and gui and gui.Parent do
+            pcall(refreshStats)
+            ticks = ticks + 1
+            if ticks % 4 == 0 then
+                pcall(refreshIdentity)
+            end
+            if ticks % 10 == 0 then
+                pcall(refreshAvatars)
+            end
+            if ticks % 20 == 0 then
+                pcall(refreshGame)
+            end
+            task.wait(1.5)
+        end
+    end)
+end
+
+local function showUnavailable()
+    applyGameToUI()
+    setBlur(Config.BlurUI, 0.8)
+    leaveLoading()
+    if not state.alive then
+        return
+    end
+    revealCard(off)
+    state.kickAt = os.clock() + Config.KickDelay
+end
+
+-- ------------------------------------------------------------------- boot
+
+setToggleIcons()
+applyTheme(false)
+
+setBlur(Config.BlurLoading, 0.6)
+fadeList(snapshot(background), 0, 1, 0.45, 0)
+revealCard(lc)
+
+local steps = {
+    {
+        label = "Preparando interface...",
+        run = function()
+            task.wait(0.15)
+        end,
+    },
+    {
+        label = "Carregando jogador...",
+        run = function()
+            refreshIdentity()
+            refreshAvatars()
+            pcall(function()
+                ContentProvider:PreloadAsync({ avatarUrl() })
+            end)
+        end,
+    },
+    {
+        label = "Verificando o jogo...",
+        run = function()
+            fetchGameInfo()
+            if not isInTargetGame() then
+                fetchCurrentGameInfo()
+            end
+            applyGameToUI()
+            pcall(function()
+                ContentProvider:PreloadAsync({ GameData.Icon, CurrentGame.Icon })
+            end)
+        end,
+    },
+    {
+        label = "Finalizando...",
+        run = function()
+            applyGameToUI()
+            refreshStats()
+        end,
+    },
+}
+
+task.spawn(function()
+    local total = #steps
+    for index, step in ipairs(steps) do
+        if not state.alive then
+            return
+        end
+        statusLabel.Text = step.label
+        target = math.clamp((index - 0.35) / total, 0, 0.96)
+
+        local startedAt = os.clock()
+        local ok, err = pcall(step.run)
+        if not ok then
+            warn("[SintoniaUI] etapa falhou:", step.label, err)
+        end
+
+        local remaining = Config.MinStepTime - (os.clock() - startedAt)
+        if remaining > 0 then
+            task.wait(remaining)
+        end
+        target = math.clamp(index / total, 0, 1)
+    end
+
+    local guard = 0
+    while state.alive and displayed < 0.995 and guard < 180 do
+        RunService.RenderStepped:Wait()
+        guard = guard + 1
+    end
+
+    target = 1
+    displayed = 1
+    barFill.Size = UDim2.new(1, 0, 1, 0)
+    percentLabel.Text = "100%"
+
+    local inGame = isInTargetGame()
+    statusLabel.Text = inGame and "Pronto" or "Jogo indisponível"
+    task.wait(0.35)
+
+    if not state.alive then
+        return
+    end
+
+    if inGame then
+        showHub()
+    else
+        showUnavailable()
+    end
+end)
